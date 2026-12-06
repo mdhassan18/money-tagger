@@ -152,7 +152,7 @@ input[type=date],input[type=password]{font:inherit;border:1px solid #d0d5dd;bord
    ===================================================================== */
 const STORE_KEY = 'moneyTagger.v1';
 const DEVICE_KEY = 'moneyTagger.device', BASE_KEY = 'moneyTagger.syncBase';
-const GOOGLE_CLIENT_ID = '';   // the Google sign-in client ID (not a secret); can also be pasted in Files & sync
+const GOOGLE_CLIENT_ID = '635902848153-a3hr2scfr22qmln5esnbeslkus0u1vpd.apps.googleusercontent.com';   // the Google sign-in client ID (not a secret); can also be pasted in Files & sync
 // L: settings that belong to this device only (Google token, Gemini key, sync on/off). Never uploaded.
 let L = {}; try { L = JSON.parse(localStorage.getItem(DEVICE_KEY) || '{}') || {}; } catch (e) { L = {}; }
 function saveDevice() { try { localStorage.setItem(DEVICE_KEY, JSON.stringify(L)); } catch (e) { console.error(e); } }
