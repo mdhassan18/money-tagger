@@ -1733,12 +1733,21 @@ function bindSyncCard(m) {
 
 /* ---------------- AI helper: Gemini. Only note text, or the shop names you tick, are ever sent ---------------- */
 const GAPI = 'https://generativelanguage.googleapis.com/v1beta';
+// the text models this key can use, newest first (kept on this device)
+async function listGeminiModels() {
+  const j = await (await fetch(`${GAPI}/models?pageSize=200`, { headers: { 'x-goog-api-key': L.geminiKey }, signal: AbortSignal.timeout(15000) })).json();
+  if (j.error) throw new Error(j.error.message || 'Could not list Gemini models');
+  const names = (j.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent')).map(m => m.name.replace(/^models\//, ''))
+    .filter(n => /^gemini-/.test(n) && !/(image|tts|audio|live|embedding|robotics|computer-use|native|learnlm)/.test(n))
+    .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+  L.geminiModels = names; saveDevice(); return names;
+}
 async function geminiModel() {
-  if (L.geminiModel) return L.geminiModel;
+  if (L.geminiPick) return L.geminiPick;          // the model chosen in Files & sync
+  if (L.geminiModel) return L.geminiModel;        // the automatic choice, found once
   let pick = 'gemini-flash-latest';
   try {
-    const j = await (await fetch(`${GAPI}/models?pageSize=200`, { headers: { 'x-goog-api-key': L.geminiKey }, signal: AbortSignal.timeout(15000) })).json();
-    const names = (j.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent')).map(m => m.name.replace(/^models\//, ''));
+    const names = await listGeminiModels();
     const flash = names.filter(n => /^gemini-[\d.]+-flash$/.test(n));
     if (names.includes('gemini-flash-latest')) pick = 'gemini-flash-latest';
     else if (flash.length) pick = flash.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0];
@@ -1758,6 +1767,7 @@ async function askGemini(prompt) {
   } catch (e) { throw new Error(e.name === 'AbortError' ? 'Gemini did not answer within a minute. Try again.' : 'Could not reach Gemini: ' + e.message); }
   finally { clearTimeout(timer); }
   const j = await r.json().catch(() => ({}));
+  if (!r.ok && r.status === 404 && L.geminiPick) throw new Error(`The model "${L.geminiPick}" is not available for your key. Pick another one in Files & sync → AI helper.`);
   if (!r.ok) { if (r.status === 404) { L.geminiModel = ''; saveDevice(); } throw new Error(r.status === 429 ? 'Gemini free-tier limit reached for now. Try again in a minute.' : (j.error?.message || 'Gemini error ' + r.status)); }
   const txt = (j.candidates?.[0]?.content?.parts || []).filter(x => !x.thought).map(x => x.text || '').join('').trim();
   try { return JSON.parse(txt.replace(/^```(?:json)?\s*/i, '').replace(/```$/, '')); } catch (e) { throw new Error('Gemini answered in a way Money Tagger could not read. Try again.'); }
@@ -1838,7 +1848,12 @@ function aiCardHTML() {
     <div class="actions"><button class="btn pri" id="gkeySave">Save key on this device</button></div>
     <p class="muted small">Get a free key at <b>aistudio.google.com</b> → Get API key. The key stays on this device only and is never synced. Only note text, or the shop names you tick, are sent to Google: never amounts, dates, account numbers or the names of family and friends. On the free tier Google may use what is sent to improve its products.</p>`;
   const n = notesToTidy().length;
-  return `<p class="muted small">Key saved on this device (ending ${esc(L.geminiKey.slice(-4))})${L.geminiModel ? ' · model ' + esc(L.geminiModel) : ''}. Only note text, or the shop names you tick, are sent: never amounts, dates, account numbers or the names of family and friends.</p>
+  const models = L.geminiModels || [];
+  if (L.geminiPick && !models.includes(L.geminiPick)) models.unshift(L.geminiPick);
+  return `<p class="muted small">Key saved on this device (ending ${esc(L.geminiKey.slice(-4))}). Only note text, or the shop names you tick, are sent: never amounts, dates, account numbers or the names of family and friends.</p>
+    <div class="form-grid"><label for="gModel">Model</label>
+      <select id="gModel"><option value="">Automatic: newest Flash${!L.geminiPick && L.geminiModel ? ` (now ${esc(L.geminiModel)})` : ''}</option>${models.map(n => `<option value="${esc(n)}" ${L.geminiPick === n ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></div>
+    <p class="muted small">${models.length ? `${models.length} models your key can use. <a href="#" id="gModels">Refresh the list</a>.` : '<a href="#" id="gModels">Load the list of models your key can use</a>.'} Flash is fast and has the biggest free allowance; Pro is smarter but slower, with a much smaller free allowance; Flash-Lite is the quickest. The choice is kept on this device.</p>
     <div class="actions"><button class="btn pri" onclick="tidyNotes()">✨ Tidy my notes${n ? ` (${n})` : ''}</button><button class="btn" onclick="guessModal()">✨ Guess categories</button></div>
     <div class="actions"><button class="btn sm" id="gTest">Test the key</button><button class="btn sm danger" id="gRemove">Remove key</button></div>`;
 }
@@ -1847,10 +1862,13 @@ function bindAiCard(m) {
   if (q('#gkeySave')) q('#gkeySave').onclick = () => { const v = q('#gkey').value.trim(); if (v.length < 20) { toast('That key looks too short'); return; } L.geminiKey = v; L.geminiModel = ''; saveDevice(); render(); toast('Key saved on this device. Press "Test the key" to check it.'); };
   if (q('#gTest')) q('#gTest').onclick = async () => {
     const b = q('#gTest'); b.disabled = true; b.textContent = 'Testing… (can take a few seconds)'; toast('✨ Asking Gemini…', [], 60000);
-    try { const r = await askGemini('Reply with this JSON only: {"ok": true}'); render(); toast(r && r.ok ? `✨ The key works (${esc(L.geminiModel)}). You can use Tidy notes and Guess categories now.` : '✨ Gemini answered, so the key works, but the reply was odd.', [], 8000); }
+    try { const r = await askGemini('Reply with this JSON only: {"ok": true}'); render(); toast(r && r.ok ? `✨ The key works (${esc(L.geminiPick || L.geminiModel)}). You can use Tidy notes and Guess categories now.` : '✨ Gemini answered, so the key works, but the reply was odd.', [], 8000); }
     catch (e) { b.disabled = false; b.textContent = 'Test the key'; toast('✨ ' + esc(e.message), [], 10000); }
   };
-  if (q('#gRemove')) q('#gRemove').onclick = () => { if (!confirm('Remove the Gemini key from this device?')) return; L.geminiKey = ''; L.geminiModel = ''; saveDevice(); render(); };
+  if (q('#gRemove')) q('#gRemove').onclick = () => { if (!confirm('Remove the Gemini key from this device?')) return; L.geminiKey = ''; L.geminiModel = ''; L.geminiPick = ''; L.geminiModels = []; saveDevice(); render(); };
+  if (q('#gModel')) q('#gModel').onchange = e => { L.geminiPick = e.target.value; if (!L.geminiPick) L.geminiModel = ''; saveDevice(); render(); toast(L.geminiPick ? `✨ Using ${esc(L.geminiPick)}. Press "Test the key" to check it.` : '✨ Back to automatic: the newest Flash model'); };
+  if (q('#gModels')) q('#gModels').onclick = async e => { e.preventDefault(); e.target.textContent = 'Loading…';
+    try { const n = await listGeminiModels(); render(); toast(`✨ ${n.length} models available`); } catch (err) { render(); toast('✨ ' + esc(err.message), [], 8000); } };
 }
 
 /* ---------------- install as an app ---------------- */

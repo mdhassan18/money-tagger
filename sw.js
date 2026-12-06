@@ -1,7 +1,7 @@
 // Money Tagger offline helper.
 // The app's own files: try the network first (so updates show up at once), fall back to the saved copy when offline.
 // Google sign-in, Drive and Gemini requests are never touched or stored here.
-const CACHE = 'money-tagger-v3';
+const CACHE = 'money-tagger-v4';
 const FILES = ['./', 'index.html', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png'];
 
 self.addEventListener('install', e => {
