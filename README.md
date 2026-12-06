@@ -2,7 +2,7 @@
 
 A small web app for tagging every bank payment: what it was for, who it was for, and who owes whom.
 
-- Reads Kotak (CSV), Equitas (Account Summary .xlsx) and ICICI (statement re-saved as .xlsx) statements.
+- Reads Kotak (CSV), Equitas (Account Summary .xlsx) and ICICI (the .xls statement, as downloaded) statements.
 - Works on a laptop and a phone, and can be installed as an app ("Add to Home screen"). Works offline.
 - **This repository holds code only.** No statements, transactions or tags are ever stored here.
   - Your data lives on your own devices.

@@ -329,7 +329,7 @@ function importEquitas(rows, fileName) {
   return addTransactions(recs, { bank: 'Equitas', acct, holder, period, file: fileName });
 }
 
-/* ---- ICICI "Detailed Statement" (OpTransactionHistory, re-saved as .xlsx) ---- */
+/* ---- ICICI "Detailed Statement" (OpTransactionHistory .xls, or the same saved as .xlsx) ---- */
 function iciciName(d) {
   let m;
   if (/^UPI\//i.test(d)) return d.split('/')[1].trim();
@@ -406,19 +406,103 @@ async function readXlsx(buf) {
   }
   return Array.from(rows, r => r || []);
 }
+/* ---- minimal old-style .xls reader (OLE2 compound file + BIFF8 records), no libraries; first worksheet only ---- */
+function readXls(buf) {
+  const u8 = new Uint8Array(buf), dv = new DataView(buf);
+  const ssz = 1 << dv.getUint16(30, true), mssz = 1 << dv.getUint16(32, true), cutoff = dv.getUint32(56, true);
+  const sec = n => (n + 1) * ssz;
+  const difat = [];
+  for (let i = 0; i < 109; i++) { const s = dv.getInt32(76 + i * 4, true); if (s >= 0) difat.push(s); }
+  for (let ds = dv.getInt32(68, true), nd = dv.getUint32(72, true); ds >= 0 && nd-- > 0 && sec(ds) + ssz <= u8.length;) {
+    const per = ssz / 4 - 1; for (let i = 0; i < per; i++) { const s = dv.getInt32(sec(ds) + i * 4, true); if (s >= 0) difat.push(s); }
+    ds = dv.getInt32(sec(ds) + per * 4, true);
+  }
+  const table = ids => { const t = []; for (const s of ids) for (let i = 0; i < ssz / 4; i++) t.push(dv.getInt32(sec(s) + i * 4, true)); return t; };
+  const fat = table(difat);
+  const chain = (start, tbl) => { const out = []; for (let s = start, g = 0; s >= 0 && s < tbl.length && g < 1e6; s = tbl[s], g++) out.push(s); return out; };
+  const gather = (ids, size, src, off) => { const out = new Uint8Array(ids.length * size); ids.forEach((s, i) => out.set(src.subarray(off(s), off(s) + size), i * size)); return out; };
+  const dir = gather(chain(dv.getInt32(48, true), fat), ssz, u8, sec), ddv = new DataView(dir.buffer);
+  const entries = [];
+  for (let o = 0; o + 128 <= dir.length; o += 128) {
+    const nl = Math.max(0, ddv.getUint16(o + 64, true) - 2); let name = '';
+    for (let i = 0; i < nl; i += 2) name += String.fromCharCode(ddv.getUint16(o + i, true));
+    entries.push({ name, type: dir[o + 66], start: ddv.getInt32(o + 116, true), size: ddv.getUint32(o + 120, true) });
+  }
+  const wb = entries.find(e => e.type === 2 && /^(Workbook|Book)$/i.test(e.name));
+  if (!wb) throw new Error('no workbook inside the file');
+  let data;
+  if (wb.size < cutoff) {
+    const mini = gather(chain(entries[0].start, fat), ssz, u8, sec);
+    data = gather(chain(wb.start, table(chain(dv.getInt32(60, true), fat))), mssz, mini, s => s * mssz);
+  } else data = gather(chain(wb.start, fat), ssz, u8, sec);
+  data = data.subarray(0, wb.size);
+  const recs = [];
+  for (let p = 0; p + 4 <= data.length;) { const t = data[p] | data[p + 1] << 8, l = data[p + 2] | data[p + 3] << 8; recs.push({ t, d: data.subarray(p + 4, p + 4 + l) }); p += 4 + l; }
+  const V = d => new DataView(d.buffer, d.byteOffset, d.byteLength);
+  // shared strings: SST record + CONTINUE records; a string's characters may carry on into the next CONTINUE, which then starts with a new flag byte
+  const sst = [], si = recs.findIndex(r => r.t === 0x00FC);
+  if (si >= 0) {
+    const segs = [recs[si].d]; for (let k = si + 1; k < recs.length && recs[k].t === 0x003C; k++) segs.push(recs[k].d);
+    let sg = 0, p = 8;
+    const b = () => { if (p >= segs[sg].length) { sg++; p = 0; } return segs[sg][p++]; };
+    const w = () => b() | b() << 8, dw = () => (w() | w() << 16) >>> 0;
+    const skip = n => { while (n > 0 && sg < segs.length) { if (p >= segs[sg].length) { sg++; p = 0; continue; } const k = Math.min(n, segs[sg].length - p); p += k; n -= k; } };
+    const total = V(segs[0]).getUint32(4, true);
+    for (let i = 0; i < total && sg < segs.length; i++) {
+      const cch = w(); let fl = b(); const rt = fl & 8 ? w() : 0, ext = fl & 4 ? dw() : 0;
+      let s = '', left = cch;
+      while (left > 0 && sg < segs.length) {
+        if (p >= segs[sg].length) { sg++; p = 0; if (sg >= segs.length) break; fl = segs[sg][p++]; }
+        const seg = segs[sg], hi = fl & 1, k = Math.min(left, Math.floor((seg.length - p) / (hi ? 2 : 1)));
+        for (let j = 0; j < k; j++) { s += String.fromCharCode(hi ? seg[p] | seg[p + 1] << 8 : seg[p]); p += hi ? 2 : 1; }
+        left -= k; if (!k) p = seg.length;
+      }
+      skip(rt * 4 + ext); sst.push(s);
+    }
+  }
+  const rk = x => { let n; if (x & 2) n = (x | 0) >> 2; else { const t = new DataView(new ArrayBuffer(8)); t.setUint32(4, x & 0xFFFFFFFC, true); n = t.getFloat64(0, true); } return x & 1 ? n / 100 : n; };
+  const xlStr = (d, o) => { const n = V(d).getUint16(o, true), fl = d[o + 2]; let p = o + 3; if (fl & 8) p += 2; if (fl & 4) p += 4; let s = '';
+    for (let i = 0; i < n && p < d.length; i++) { s += String.fromCharCode(fl & 1 ? d[p] | d[p + 1] << 8 : d[p]); p += fl & 1 ? 2 : 1; } return s; };
+  const rows = [], put = (r, c, v) => { (rows[r] ||= [])[c] = v; };
+  let sheet = -1, inSheet = false;
+  for (let k = 0; k < recs.length; k++) {
+    const { t, d } = recs[k];
+    if (t === 0x0809) { if (d.length >= 4 && V(d).getUint16(2, true) === 0x10) { sheet++; inSheet = sheet === 0; } continue; }
+    if (!inSheet) continue;
+    if (t === 0x000A) break;   // end of the first worksheet
+    if (d.length < 6) continue;
+    const v = V(d), r = v.getUint16(0, true), c = v.getUint16(2, true);
+    if (t === 0x00FD) put(r, c, sst[v.getUint32(6, true)] ?? '');
+    else if (t === 0x0203) put(r, c, v.getFloat64(6, true));
+    else if (t === 0x027E) put(r, c, rk(v.getUint32(6, true)));
+    else if (t === 0x00BD) { const last = v.getUint16(d.length - 2, true); for (let cc = c, o = 4; cc <= last && o + 6 <= d.length - 2; cc++, o += 6) put(r, cc, rk(v.getUint32(o + 2, true))); }
+    else if (t === 0x0204 || t === 0x00D6) put(r, c, xlStr(d, 6));
+    else if (t === 0x0006) { if (v.getUint16(12, true) !== 0xFFFF) put(r, c, v.getFloat64(6, true)); else if (d[6] === 0 && recs[k + 1]?.t === 0x0207) put(r, c, xlStr(recs[k + 1].d, 0)); }
+  }
+  return Array.from(rows, r => Array.from(r || [], x => x ?? ''));
+}
+/* some banks send an HTML table named .xls */
+function htmlTableRows(text) {
+  const doc = new DOMParser().parseFromString(text, 'text/html');
+  return [...doc.querySelectorAll('tr')].map(tr => [...tr.children].map(td => td.textContent.replace(/\s+/g, ' ').trim()));
+}
 async function importFile(f) {
   const name = f.name, lower = name.toLowerCase();
   const head = new Uint8Array(await f.slice(0, 8).arrayBuffer());
-  if (head[0] === 0xD0 && head[1] === 0xCF) throw new Error('This is an old-style .xls file, which browsers cannot read. Open it in Excel, choose File → Save As → "Excel Workbook (*.xlsx)", then drop the .xlsx here.');
-  if (head[0] === 0x50 && head[1] === 0x4B) {
-    const rows = await readXlsx(await f.arrayBuffer());
+  let rows = null;
+  if (head[0] === 0xD0 && head[1] === 0xCF) {
+    try { rows = readXls(await f.arrayBuffer()); }
+    catch (e) { throw new Error(`Could not read this old-style .xls file (${e.message}). Open it in Excel, choose File → Save As → "Excel Workbook (*.xlsx)", then drop the .xlsx here.`); }
+  } else if (head[0] === 0x50 && head[1] === 0x4B) rows = await readXlsx(await f.arrayBuffer());
+  else if (/\.xls$/.test(lower) && /^\s*</.test(new TextDecoder().decode(head))) rows = htmlTableRows(await f.text());
+  if (rows) {
     const text = rows.slice(0, 40).map(r => r.join(' ')).join(' ');
     if (/Equitas/i.test(text) || rows.some(r => r.includes('Tran Date') && r.includes('Debits'))) return importEquitas(rows, name);
     if (rows.some(r => r.some(c => /Transaction Remarks/i.test(String(c))))) return importICICI(rows, name);
     throw new Error('This Excel file is not a statement format Money Tagger knows (Kotak CSV, Equitas, ICICI).');
   }
   if (lower.endsWith('.csv') || lower.endsWith('.txt')) return importKotak(await f.text(), name);
-  throw new Error('Unknown file type. Use the Kotak CSV, the Equitas .xlsx report, or the ICICI statement saved as .xlsx.');
+  throw new Error('Unknown file type. Use the Kotak CSV, the Equitas .xlsx report, or the ICICI .xls statement.');
 }
 
 /* ---------------- people / name merging ---------------- */
@@ -707,7 +791,7 @@ function closeModal() { document.getElementById('modalHost').innerHTML = ''; }
 /* ---------------- welcome / import ---------------- */
 function welcomeHTML() {
   return `<div class="card"><h2>Welcome to Money Tagger</h2>
-  <p>Load your bank statements: <b>Kotak</b> (CSV), <b>Equitas</b> (Account Summary .xlsx) or <b>ICICI</b> (statement re-saved as .xlsx). You can drop several at once. Everything stays on this device. If you turn on sync, it is also kept in a private, hidden folder of your own Google Drive, so your laptop and phone stay in step.</p>
+  <p>Load your bank statements: <b>Kotak</b> (CSV), <b>Equitas</b> (Account Summary .xlsx) or <b>ICICI</b> (the .xls statement, as downloaded). You can drop several at once. Everything stays on this device. If you turn on sync, it is also kept in a private, hidden folder of your own Google Drive, so your laptop and phone stay in step.</p>
   ${canSync() ? `<div class="sugbox green" style="margin:0 0 14px">Already using Money Tagger on another device? <button class="btn sm pri" id="welcomeSync">Turn on sync</button> and everything comes here.</div>` : ''}
   <div class="drop" id="drop"><p><b>Drop statement files here</b></p><p class="muted">or</p><button class="btn pri" id="pick">Choose files</button></div>
   <p class="muted small">Have a backup file? <a href="#" id="restoreLink">Restore a backup file</a>.</p></div>`;
@@ -1139,7 +1223,7 @@ function renderIO(m) {
     <div class="card"><h3>☁ Sync with Google Drive</h3>${syncCardHTML()}</div>
     <div class="card"><h3>✨ AI helper (Gemini)</h3>${aiCardHTML()}</div></div>
   <div class="grid g2">
-    <div class="card"><h3>Load a statement</h3><p class="muted">Kotak CSV, Equitas Account Summary (.xlsx) or ICICI statement. ICICI gives an old .xls file: open it in Excel and <b>Save As → Excel Workbook (.xlsx)</b> first. Loading a newer statement only adds new transactions: everything you have tagged stays. Transfers between your accounts are matched automatically.</p>
+    <div class="card"><h3>Load a statement</h3><p class="muted">Kotak CSV, Equitas Account Summary (.xlsx) or ICICI statement (.xls, just as the bank gives it). Loading a newer statement only adds new transactions: everything you have tagged stays. Transfers between your accounts are matched automatically.</p>
       <div class="drop" id="drop"><p><b>Drop statement files here</b></p><button class="btn pri" id="pick">Choose files</button></div>
       <p style="margin-top:12px"><button class="btn" id="addManual">+ Add cash / UPI Lite spending by hand</button></p>
       ${S.statements.length ? `<h3 style="margin-top:16px">Loaded so far</h3>${S.statements.map(s => `<div class="list-row small"><span><b>${esc(s.bank || 'Kotak')}${s.acct ? ' ••' + esc(String(s.acct).slice(-4)) : ''}</b> · ${esc(s.file)}<br><span class="muted">${esc(s.period)}</span></span><span>${s.added} added${s.dup ? `, ${s.dup} skipped` : ''}</span></div>`).join('')}` : ''}</div>
