@@ -1,0 +1,8 @@
+# Never commit money data: statements, exports and backups stay off GitHub.
+*.csv
+*.xls
+*.xlsx
+*.json
+!manifest.webmanifest
+# the old single-file version (replaced by index.html)
+Money Tagger.html
