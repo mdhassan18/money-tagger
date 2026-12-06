@@ -1737,7 +1737,7 @@ async function geminiModel() {
   if (L.geminiModel) return L.geminiModel;
   let pick = 'gemini-flash-latest';
   try {
-    const j = await (await fetch(`${GAPI}/models?pageSize=200`, { headers: { 'x-goog-api-key': L.geminiKey } })).json();
+    const j = await (await fetch(`${GAPI}/models?pageSize=200`, { headers: { 'x-goog-api-key': L.geminiKey }, signal: AbortSignal.timeout(15000) })).json();
     const names = (j.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent')).map(m => m.name.replace(/^models\//, ''));
     const flash = names.filter(n => /^gemini-[\d.]+-flash$/.test(n));
     if (names.includes('gemini-flash-latest')) pick = 'gemini-flash-latest';
@@ -1750,8 +1750,13 @@ async function askGemini(prompt) {
   if (!L.geminiKey) throw new Error('Add your Gemini key in Files & sync first');
   if (!navigator.onLine) throw new Error('You are offline');
   const model = await geminiModel();
-  const r = await fetch(`${GAPI}/models/${model}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': L.geminiKey },
-    body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: { temperature: 0.2, responseMimeType: 'application/json' } }) });
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 60000);
+  let r;
+  try {
+    r = await fetch(`${GAPI}/models/${model}:generateContent`, { method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json', 'x-goog-api-key': L.geminiKey },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: { temperature: 0.2, responseMimeType: 'application/json' } }) });
+  } catch (e) { throw new Error(e.name === 'AbortError' ? 'Gemini did not answer within a minute. Try again.' : 'Could not reach Gemini: ' + e.message); }
+  finally { clearTimeout(timer); }
   const j = await r.json().catch(() => ({}));
   if (!r.ok) { if (r.status === 404) { L.geminiModel = ''; saveDevice(); } throw new Error(r.status === 429 ? 'Gemini free-tier limit reached for now. Try again in a minute.' : (j.error?.message || 'Gemini error ' + r.status)); }
   const txt = (j.candidates?.[0]?.content?.parts || []).filter(x => !x.thought).map(x => x.text || '').join('').trim();
@@ -1840,7 +1845,11 @@ function aiCardHTML() {
 function bindAiCard(m) {
   const q = s => m.querySelector(s);
   if (q('#gkeySave')) q('#gkeySave').onclick = () => { const v = q('#gkey').value.trim(); if (v.length < 20) { toast('That key looks too short'); return; } L.geminiKey = v; L.geminiModel = ''; saveDevice(); render(); toast('Key saved on this device. Press "Test the key" to check it.'); };
-  if (q('#gTest')) q('#gTest').onclick = async () => { try { const r = await askGemini('Reply with this JSON only: {"ok": true}'); toast(r && r.ok ? `✨ The key works (${esc(L.geminiModel)})` : '✨ Gemini answered, but oddly'); render(); } catch (e) { toast('✨ ' + esc(e.message), [], 7000); } };
+  if (q('#gTest')) q('#gTest').onclick = async () => {
+    const b = q('#gTest'); b.disabled = true; b.textContent = 'Testing… (can take a few seconds)'; toast('✨ Asking Gemini…', [], 60000);
+    try { const r = await askGemini('Reply with this JSON only: {"ok": true}'); render(); toast(r && r.ok ? `✨ The key works (${esc(L.geminiModel)}). You can use Tidy notes and Guess categories now.` : '✨ Gemini answered, so the key works, but the reply was odd.', [], 8000); }
+    catch (e) { b.disabled = false; b.textContent = 'Test the key'; toast('✨ ' + esc(e.message), [], 10000); }
+  };
   if (q('#gRemove')) q('#gRemove').onclick = () => { if (!confirm('Remove the Gemini key from this device?')) return; L.geminiKey = ''; L.geminiModel = ''; saveDevice(); render(); };
 }
 
